@@ -1,0 +1,535 @@
+---
+title: "Devereux Water Quality"
+author: "Samuel A. Cervantes"
+format:
+  html:
+    code-fold: true
+    embed-resources: true
+    toc: true
+execute:
+  warning: false
+  message: false
+---
+
+# Load libraries
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(tidyr)
+library(purrr)
+library(leaflet)
+library(bslib)
+library(knitr)
+```
+
+# Clean the 2017 to 2026 master data
+
+```{r}
+raw_path  <- "data/Devereux Slough Water Monitoring Data - Master Data.csv"
+clean_path <- "data/water_quality_data.csv"
+
+if (file.exists(raw_path)) {
+
+  raw <- readr::read_csv(
+    raw_path,
+    col_types = readr::cols(.default = readr::col_character())
+  )
+
+  final_cols <- c(
+    "Date", "Time", "Site", "Depth (cm)", "Instrument Used",
+    "Dissolved Oxygen (mg/L)", "Dissolved Oxygen (%)",
+    "Conductivity-specific (mS/cm)", "Salinity (ppt)",
+    "Temperature (C)", "Pressure (mmHg)", "pH", "Turbidity (cm)", "Comments"
+  )
+
+  col_map <- c("Instrument Used" = "Sample Type")
+
+  na_tokens <- c(
+    "", "---", "--", "-", "na", "Na", "NA",
+    "N/A", "n/a", "nan", "NAN", "null", "Null", "NULL"
+  )
+
+  clean_list <- lapply(final_cols, function(col) {
+    src <- if (col %in% names(col_map)) col_map[[col]] else col
+
+    if (src %in% names(raw)) {
+      v <- raw[[src]] |> stringr::str_trim()
+      v[v %in% na_tokens] <- ""
+    } else {
+      v <- rep("", nrow(raw))
+    }
+
+    return(v)
+  })
+
+  cleaned <- as.data.frame(clean_list, stringsAsFactors = FALSE)
+  names(cleaned) <- final_cols
+
+  # Uppercase site names
+  cleaned$Site <- toupper(cleaned$Site)
+
+  # Save cleaned file
+  readr::write_csv(cleaned, clean_path)
+  message("✅ Cleaned data written to data/water_quality_data.csv")
+
+} else {
+  warning("⚠️ Raw file not found at: ", raw_path)
+}
+```
+
+# Period comparison: 2007 to 2011 vs 2017 to 2026
+
+## Setup
+
+Paths for the historic DSMP data and the NOAA USCRN Santa Barbara daily weather file. Values outside the plausible ranges below are treated as data entry errors (things like 213 mg/L DO or 240 °C) and dropped. Ranges in the raw sheet (e.g. "7.2 - 7.4"), "OVER"/"UNDER" flags, and other text entries also become NA.
+
+```{r}
+old_path     <- "data/DSMP_combined_2007-2011.csv"
+weather_path <- "data/crn_santa_barbara_2007_2026.csv"
+
+# Parameters measured in both periods (pH was not recorded 2007 to 2011)
+params <- c(
+  "DO_mgL"   = "Dissolved Oxygen (mg/L)",
+  "DO_pct"   = "Dissolved Oxygen (%)",
+  "SpC_mScm" = "Conductivity-specific (mS/cm)",
+  "Sal_ppt"  = "Salinity (ppt)",
+  "Temp_C"   = "Temperature (C)",
+  "Secchi_cm"= "Turbidity (cm)"
+)
+
+# Plausible range QC limits (Devereux goes hypersaline, so salinity/SpC caps are high)
+qc_limits <- tribble(
+  ~parameter,  ~min, ~max,
+  "DO_mgL",       0,   25,
+  "DO_pct",       0,  300,
+  "SpC_mScm",     0,  250,
+  "Sal_ppt",      0,  200,
+  "Temp_C",       0,   40,
+  "Secchi_cm",    0,  300
+)
+
+param_labels <- c(
+  DO_mgL    = "Dissolved oxygen (mg/L)",
+  DO_pct    = "Dissolved oxygen (% sat)",
+  SpC_mScm  = "Specific conductance (mS/cm)",
+  Sal_ppt   = "Salinity (ppt)",
+  Temp_C    = "Water temperature (°C)",
+  Secchi_cm = "Secchi / turbidity tube depth (cm)"
+)
+
+# Colorblind safe palette (Okabe Ito): orange vs blue reads well for all common types of color blindness
+period_cols <- c("2007 to 2011" = "#E69F00", "2017 to 2026" = "#0072B2")
+season_cols <- c("All year" = "grey45", "Dry (May to Oct)" = "#D55E00", "Wet (Nov to Apr)" = "#56B4E9")
+
+# One clean theme for every figure
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(legend.position = "top",
+          panel.grid.minor = element_blank(),
+          strip.text = element_text(face = "bold"),
+          plot.title = element_text(face = "bold"))
+)
+
+# Strict numeric parse: anything that is not a clean number becomes NA
+to_num <- function(x) suppressWarnings(as.numeric(str_trim(x)))
+
+# Depth harmonizing: Surface/0 to 20 cm = "Surface", Bottom = "Bottom", else numeric depth
+depth_class <- function(d) {
+  d <- str_to_lower(str_trim(d))
+  num <- suppressWarnings(as.numeric(d))
+  case_when(
+    d %in% c("surface", "suface", "surf") ~ "Surface",
+    str_detect(d, "^bot")                ~ "Bottom",
+    !is.na(num) & num <= 20              ~ "Surface",
+    !is.na(num)                          ~ "Profile",
+    TRUE                                 ~ NA_character_
+  )
+}
+
+season_of <- function(date) {
+  if_else(month(date) %in% c(11, 12, 1, 2, 3, 4), "Wet (Nov to Apr)", "Dry (May to Oct)")
+}
+```
+
+## Load and stack both periods
+
+```{r}
+old_raw <- read_csv(old_path, col_types = cols(.default = col_character()))
+new_raw <- read_csv(clean_path, col_types = cols(.default = col_character()))
+
+tidy_wq <- function(df, period) {
+  df |>
+    transmute(
+      date      = suppressWarnings(mdy(Date)),
+      site      = str_trim(Site),
+      depth_raw = str_trim(`Depth (cm)`),
+      across(all_of(unname(params)), to_num)
+    ) |>
+    rename(!!!params) |>
+    mutate(
+      period      = period,
+      depth_class = depth_class(depth_raw),
+      depth_cm    = suppressWarnings(as.numeric(depth_raw))
+    ) |>
+    filter(!is.na(date))
+}
+
+wq <- bind_rows(
+  tidy_wq(old_raw, "2007 to 2011"),
+  tidy_wq(new_raw, "2017 to 2026")
+) |>
+  mutate(
+    period = factor(period, levels = c("2007 to 2011", "2017 to 2026")),
+    year   = year(date),
+    month  = month(date, label = TRUE),
+    season = season_of(date)
+  )
+
+# Long format with QC applied
+wq_long <- wq |>
+  pivot_longer(all_of(names(params)), names_to = "parameter", values_to = "value") |>
+  left_join(qc_limits, by = "parameter") |>
+  mutate(qc_flag = !is.na(value) & (value < min | value > max))
+
+qc_summary <- wq_long |>
+  filter(!is.na(value)) |>
+  count(period, parameter, qc_flag) |>
+  pivot_wider(names_from = qc_flag, values_from = n, values_fill = 0) |>
+  rename(kept = `FALSE`, dropped_out_of_range = `TRUE`)
+
+wq_long <- wq_long |> filter(!is.na(value), !qc_flag) |> select(-min, -max, -qc_flag)
+
+kable(qc_summary, caption = "Values kept vs dropped by the plausible range QC")
+```
+
+## Sampling effort
+
+Both periods have different site names, sampling frequency, and months covered, so the comparison below sticks to surface readings.
+
+```{r}
+wq |>
+  distinct(period, year, date) |>
+  count(period, year, name = "sampling_days") |>
+  kable(caption = "Sampling days per year")
+```
+
+## Daily surface values
+
+To avoid letting heavily sampled days (or sites) dominate, each parameter is reduced to one **slough wide median surface value per sampling day**. Most figures below use this.
+
+```{r}
+surface_daily <- wq_long |>
+  filter(depth_class == "Surface") |>
+  group_by(period, date, year, season, month, parameter) |>
+  summarise(value = median(value), n_sites = n_distinct(site), .groups = "drop") |>
+  mutate(label = param_labels[parameter])
+
+
+summary_tbl <- surface_daily |>
+  group_by(label, period) |>
+  summarise(
+    n_days = n(),
+    mean   = mean(value),
+    median = median(value),
+    sd     = sd(value),
+    min    = min(value),
+    max    = max(value),
+    .groups = "drop"
+  ) |>
+  mutate(across(where(is.double), \(x) round(x, 2)))
+
+kable(summary_tbl, caption = "Surface water quality summary by period (daily medians)")
+```
+
+# Normality check
+
+Before comparing periods, check whether each parameter is normally distributed. This decides whether tests should be parametric (t test) or nonparametric (Wilcoxon).
+
+## Q-Q plots
+
+Points falling on the line means roughly normal. Curves or tails peeling off the line mean skew or heavy tails.
+
+```{r}
+#| fig-height: 9
+ggplot(surface_daily, aes(sample = value, color = period)) +
+  stat_qq(size = 0.8, alpha = 0.6) +
+  stat_qq_line() +
+  facet_wrap(~ label, scales = "free", ncol = 2) +
+  scale_color_manual(values = period_cols) +
+  labs(x = "Theoretical quantiles", y = "Sample quantiles", color = NULL,
+       title = "Normal Q-Q plots by period")
+```
+
+## Shapiro-Wilk tests
+
+p < 0.05 means the data are **not** normally distributed. Also shown: skewness, and the test on log transformed values to see if a log fixes it.
+
+```{r}
+skewness <- function(x) { x <- x[!is.na(x)]; mean((x - mean(x))^3) / sd(x)^3 }
+
+shapiro_safe <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) < 3 || length(unique(x)) < 3) return(NA_real_)
+  if (length(x) > 5000) x <- sample(x, 5000)
+  shapiro.test(x)$p.value
+}
+
+normality_tbl <- surface_daily |>
+  group_by(label, period) |>
+  summarise(
+    n          = n(),
+    skew       = skewness(value),
+    W_p        = shapiro_safe(value),
+    W_p_log    = shapiro_safe(log1p(value)),
+    .groups = "drop"
+  ) |>
+  mutate(
+    normal     = if_else(W_p >= 0.05, "yes", "no"),
+    normal_log = if_else(W_p_log >= 0.05, "yes", "no"),
+    across(c(skew), \(x) round(x, 2)),
+    across(c(W_p, W_p_log), \(x) signif(x, 3))
+  )
+
+kable(normality_tbl, caption = "Shapiro-Wilk normality tests (raw and log(1 + x))")
+```
+
+# Nonparametric period comparison
+
+Since no parameter is normally distributed (even after log transforming), the periods are compared with nonparametric tests on daily surface medians:
+
+- **Wilcoxon rank sum (Mann Whitney U)**: do values tend to be higher or lower in one period? Run on all data and separately for wet and dry seasons, since the two periods sampled different months.
+- **Hodges Lehmann estimate** (with 95% CI): the typical shift between periods, in the parameter's units. Positive means 2017 to 2026 is higher.
+- **Rank biserial correlation (r)**: effect size from -1 to 1. Rough guide: |r| < 0.1 negligible, 0.1 to 0.3 small, 0.3 to 0.5 medium, > 0.5 large.
+- **Kolmogorov Smirnov (KS)**: did the whole distribution shift or change shape, not just the middle?
+- **Holm adjusted p values** to account for running many tests at once.
+
+```{r}
+np_compare <- function(d) {
+  old <- d$value[d$period == "2007 to 2011"]
+  new <- d$value[d$period == "2017 to 2026"]
+  n1 <- length(new); n2 <- length(old)
+  if (n1 < 5 || n2 < 5) return(tibble(n_old = n2, n_new = n1))
+  w  <- wilcox.test(new, old, conf.int = TRUE, exact = FALSE)
+  ks <- suppressWarnings(ks.test(new, old))
+  tibble(
+    n_old       = n2,
+    n_new       = n1,
+    median_old  = median(old),
+    median_new  = median(new),
+    HL_shift    = unname(w$estimate),
+    CI_low      = w$conf.int[1],
+    CI_high     = w$conf.int[2],
+    r_rb        = 2 * unname(w$statistic) / (n1 * n2) - 1,   # rank biserial
+    wilcox_p    = w$p.value,
+    ks_D        = unname(ks$statistic),
+    ks_p        = ks$p.value
+  )
+}
+
+np_tests <- bind_rows(
+  surface_daily |> mutate(season = "All year"),
+  surface_daily
+) |>
+  mutate(season = factor(season, levels = c("All year", "Dry (May to Oct)", "Wet (Nov to Apr)"))) |>
+  group_by(label, season) |>
+  group_modify(~ np_compare(.x)) |>
+  ungroup() |>
+  mutate(
+    wilcox_p_adj = p.adjust(wilcox_p, method = "holm"),
+    ks_p_adj     = p.adjust(ks_p, method = "holm"),
+    effect = case_when(abs(r_rb) < 0.1 ~ "negligible", abs(r_rb) < 0.3 ~ "small",
+                       abs(r_rb) < 0.5 ~ "medium", TRUE ~ "large"),
+    sig = case_when(wilcox_p_adj < 0.001 ~ "***", wilcox_p_adj < 0.01 ~ "**",
+                    wilcox_p_adj < 0.05 ~ "*", TRUE ~ "ns")
+  )
+
+np_tests |>
+  transmute(
+    Parameter = label, Season = season, n_old, n_new,
+    `Median 07 to 11` = round(median_old, 2),
+    `Median 17 to 26` = round(median_new, 2),
+    `HL shift [95% CI]` = sprintf("%.2f [%.2f, %.2f]", HL_shift, CI_low, CI_high),
+    `r (rank biserial)` = round(r_rb, 2),
+    Effect = effect,
+    `Wilcoxon p (Holm)` = signif(wilcox_p_adj, 3),
+    Sig = sig,
+    `KS D` = round(ks_D, 2),
+    `KS p (Holm)` = signif(ks_p_adj, 3)
+  ) |>
+  kable(caption = "Nonparametric comparison of daily surface medians, 2017 to 2026 vs 2007 to 2011")
+```
+
+Effect sizes at a glance. Bars to the right mean higher values in 2017 to 2026; faded bars are not significant after Holm correction.
+
+```{r}
+#| fig-height: 5
+np_tests |>
+  mutate(significant = wilcox_p_adj < 0.05) |>
+  ggplot(aes(r_rb, fct_rev(label), fill = season, alpha = significant)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_vline(xintercept = 0) +
+  geom_vline(xintercept = c(-0.3, 0.3), linetype = "dotted", color = "grey50") +
+  scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.3), guide = "none") +
+  scale_fill_manual(values = season_cols) +
+  scale_x_continuous(limits = c(-1, 1)) +
+  labs(x = "Rank biserial r (2017 to 2026 vs 2007 to 2011)", y = NULL, fill = NULL,
+       title = "Effect size of period differences")
+```
+
+# Comparison figures
+
+## Boxplots by period
+
+```{r}
+#| fig-height: 7
+ggplot(surface_daily, aes(period, value, fill = period)) +
+  geom_violin(alpha = 0.35, color = NA) +
+  geom_boxplot(width = 0.18, outlier.size = 0.6) +
+  facet_wrap(~ label, scales = "free_y", ncol = 2) +
+  scale_fill_manual(values = period_cols) +
+  labs(x = NULL, y = NULL, title = "Surface water quality by period") +
+  theme(legend.position = "none")
+```
+
+## By year
+
+Each box is one year of daily surface medians. The 2012 to 2016 gap is left blank.
+
+```{r}
+#| fig-height: 9
+surface_daily |>
+  mutate(year = factor(year, levels = 2007:2026)) |>
+  ggplot(aes(year, value, fill = period)) +
+  geom_boxplot(outlier.size = 0.4, linewidth = 0.3) +
+  facet_wrap(~ label, scales = "free_y", ncol = 1) +
+  scale_x_discrete(drop = FALSE) +
+  scale_fill_manual(values = period_cols) +
+  labs(x = NULL, y = NULL, fill = NULL, title = "Surface water quality by year") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+```
+
+## Monthly medians
+
+```{r}
+#| fig-height: 7
+surface_daily |>
+  group_by(period, month, label) |>
+  summarise(med = median(value), q25 = quantile(value, .25),
+            q75 = quantile(value, .75), .groups = "drop") |>
+  ggplot(aes(month, med, color = period, group = period)) +
+  geom_ribbon(aes(ymin = q25, ymax = q75, fill = period), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 1.4) +
+  facet_wrap(~ label, scales = "free_y", ncol = 2) +
+  scale_color_manual(values = period_cols) +
+  scale_fill_manual(values = period_cols) +
+  labs(x = NULL, y = "Monthly median (IQR shaded)", color = NULL, fill = NULL) +
+  theme(legend.position = "top", axis.text.x = element_text(size = 7))
+```
+
+# Weather context (NOAA USCRN Santa Barbara)
+
+The CRN file uses the standard USCRN daily column order. The station record starts in **August 2008**, so the first year of the historic period has no matching weather data. Missing values are coded as -9999.
+
+```{r}
+weather <- read_csv(weather_path, show_col_types = FALSE) |>
+  transmute(
+    date      = as_date(date),
+    tmax_c    = x6,
+    tmin_c    = x7,
+    tmean_c   = x8,
+    precip_mm = x10,
+    solar_mj  = x11,
+    rh_mean   = x18
+  ) |>
+  mutate(across(-date, \(x) if_else(x <= -99, NA_real_, x))) |>
+  mutate(
+    water_year = if_else(month(date) >= 10, year(date) + 1, year(date)),
+    period = case_when(
+      year(date) %in% 2007:2011 ~ "2007 to 2011",
+      year(date) %in% 2017:2026 ~ "2017 to 2026",
+      TRUE ~ "Between periods"
+    )
+  )
+```
+
+## Rainfall by water year
+
+```{r}
+wy <- weather |>
+  group_by(water_year) |>
+  summarise(
+    days_obs  = sum(!is.na(precip_mm)),
+    precip_mm = sum(precip_mm, na.rm = TRUE),
+    tmean_c   = mean(tmean_c, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  filter(days_obs >= 330) |>   # drop incomplete water years
+  mutate(period = case_when(
+    water_year %in% 2008:2011 ~ "2007 to 2011",
+    water_year %in% 2017:2026 ~ "2017 to 2026",
+    TRUE ~ "Between periods"
+  ))
+
+ggplot(wy, aes(factor(water_year), precip_mm, fill = period)) +
+  geom_col() +
+  geom_hline(yintercept = mean(wy$precip_mm), linetype = "dashed") +
+  scale_fill_manual(values = c(period_cols, "Between periods" = "grey70")) +
+  labs(x = "Water year (Oct to Sep)", y = "Total precipitation (mm)", fill = NULL,
+       title = "Annual rainfall, Santa Barbara USCRN (dashed = record mean)") +
+  theme(legend.position = "top", axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+wy |>
+  filter(period != "Between periods") |>
+  group_by(period) |>
+  summarise(water_years      = n(),
+            mean_precip_mm   = round(mean(precip_mm)),
+            median_precip_mm = round(median(precip_mm)),
+            min_precip_mm    = round(min(precip_mm)),
+            max_precip_mm    = round(max(precip_mm)),
+            mean_air_temp_c  = round(mean(tmean_c), 1)) |>
+  kable(caption = "Rainfall and air temperature by period (complete water years only)")
+```
+
+## Monthly rainfall by period
+
+Lines up with the monthly water quality medians above, so wet season timing can be compared directly.
+
+```{r}
+weather |>
+  filter(period != "Between periods") |>
+  mutate(month = month(date, label = TRUE)) |>
+  group_by(period, year = year(date), month) |>
+  summarise(precip = sum(precip_mm, na.rm = TRUE), .groups = "drop") |>
+  group_by(period, month) |>
+  summarise(med = median(precip), q25 = quantile(precip, .25),
+            q75 = quantile(precip, .75), .groups = "drop") |>
+  ggplot(aes(month, med, color = period, group = period)) +
+  geom_ribbon(aes(ymin = q25, ymax = q75, fill = period), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 1.4) +
+  scale_color_manual(values = period_cols) +
+  scale_fill_manual(values = period_cols) +
+  labs(x = NULL, y = "Monthly rainfall, median (IQR shaded) (mm)", color = NULL, fill = NULL,
+       title = "Monthly rainfall by period")
+```
+
+# Caveats
+
+- **No pH comparison**: pH was not recorded in 2007 to 2011.
+- **Different instruments**: YSI 85 / 30M historically vs YSI 2030 / Pro ODO now. Some of any shift could be instrument related.
+- **Different sites**: historic DV00 to DV03 vs current PIER, VBR1, MO1, CUL1. Slough wide daily medians smooth this over, but site mix still differs.
+- **Mouth state matters a lot**: Devereux open/closed status drives salinity and DO more than anything here. Mouth open/closed dates would be worth adding to the time series plots.
+- **2012 to 2016 gap** and only partial 2007, 2011, and 2026 sampling.
+- **Weather** only covers August 2008 onward.
+
+# Next steps: statistical tests to run
+
+- **Seasonal differences**: Kruskal Wallis with Dunn's post hoc test across months or seasons.
+- **Long term trend**: Seasonal Mann Kendall with Sen's slope on monthly medians (`trend` package).
+- **Hypoxia**: Fisher's exact test on the share of bottom DO readings below 2 mg/L by period.
+- **Weather links**: Spearman correlations of salinity vs rainfall and water vs air temperature.
+- **Covariates to add**: mouth open/closed status and instrument type.
