@@ -430,9 +430,16 @@ surface_daily |>
 
 # Weather context (NOAA USCRN Santa Barbara)
 
-The CRN file uses the standard USCRN daily column order. The station record starts in **August 2008**, so the first year of the historic period has no matching weather data. Missing values are coded as -9999.
+Weather data were gathered from the NOAA U.S. Climate Reference Network (USCRN) daily product for station **CRND0103** (CA_Santa_Barbara_11_W), available at <https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01>. The CRN file uses the standard USCRN daily column order. The station record starts in **August 2008**, so the first year of the historic period has no matching weather data. Missing values are coded as -9999.
 
 ```{r}
+station_code <- "CRND0103"
+station_name <- "CA_Santa_Barbara_11_W"
+base_url     <- "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01"
+
+weather_source <- paste0("Source: NOAA USCRN station ", station_code,
+                         " (", station_name, "), ", base_url)
+
 weather <- read_csv(weather_path, show_col_types = FALSE) |>
   transmute(
     date      = as_date(date),
@@ -477,7 +484,8 @@ ggplot(wy, aes(factor(water_year), precip_mm, fill = period)) +
   geom_hline(yintercept = mean(wy$precip_mm), linetype = "dashed") +
   scale_fill_manual(values = c(period_cols, "Between periods" = "grey70")) +
   labs(x = "Water year (Oct to Sep)", y = "Total precipitation (mm)", fill = NULL,
-       title = "Annual rainfall, Santa Barbara USCRN (dashed = record mean)") +
+       title = "Annual rainfall, Santa Barbara USCRN (dashed = record mean)",
+       caption = weather_source) +
   theme(legend.position = "top", axis.text.x = element_text(angle = 45, hjust = 1))
 ```
 
@@ -491,7 +499,8 @@ wy |>
             min_precip_mm    = round(min(precip_mm)),
             max_precip_mm    = round(max(precip_mm)),
             mean_air_temp_c  = round(mean(tmean_c), 1)) |>
-  kable(caption = "Rainfall and air temperature by period (complete water years only)")
+  kable(caption = paste0("Rainfall and air temperature by period (complete water years only). ",
+                         weather_source))
 ```
 
 ## Monthly rainfall by period
@@ -514,7 +523,8 @@ weather |>
   scale_color_manual(values = period_cols) +
   scale_fill_manual(values = period_cols) +
   labs(x = NULL, y = "Monthly rainfall, median (IQR shaded) (mm)", color = NULL, fill = NULL,
-       title = "Monthly rainfall by period")
+       title = "Monthly rainfall by period",
+       caption = weather_source)
 ```
 
 # Caveats
@@ -524,12 +534,4 @@ weather |>
 - **Different sites**: historic DV00 to DV03 vs current PIER, VBR1, MO1, CUL1. Slough wide daily medians smooth this over, but site mix still differs.
 - **Mouth state matters a lot**: Devereux open/closed status drives salinity and DO more than anything here. Mouth open/closed dates would be worth adding to the time series plots.
 - **2012 to 2016 gap** and only partial 2007, 2011, and 2026 sampling.
-- **Weather** only covers August 2008 onward.
-
-# Next steps: statistical tests to run
-
-- **Seasonal differences**: Kruskal Wallis with Dunn's post hoc test across months or seasons.
-- **Long term trend**: Seasonal Mann Kendall with Sen's slope on monthly medians (`trend` package).
-- **Hypoxia**: Fisher's exact test on the share of bottom DO readings below 2 mg/L by period.
-- **Weather links**: Spearman correlations of salinity vs rainfall and water vs air temperature.
-- **Covariates to add**: mouth open/closed status and instrument type.
+- **Weather data source**: NOAA USCRN station CRND0103 (CA_Santa_Barbara_11_W), daily product from https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01.
